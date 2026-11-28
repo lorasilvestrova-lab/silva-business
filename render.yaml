@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: silva-business-demo
+    runtime: python
+    plan: free
+    buildCommand: python -m py_compile app.py bot.py
+    startCommand: python app.py
+    envVars:
+      - key: SILVA_TEST_PASSWORD
+        generateValue: true
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_OWNER_ID
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
