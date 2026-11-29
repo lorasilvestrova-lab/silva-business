@@ -77,6 +77,8 @@ def order_buttons(order):
         actions.append(("🏬 Готовий до видачі", "pickup_ready") if pickup else ("📦 Підготувати", "prepare"))
     elif status == "Готується до відправлення" and not pickup:
         actions.append(("🚚 Відправлено", "ship"))
+    if not pickup and status in ("Готується до відправлення", "Відправлено"):
+        actions.append(("✏️ Змінити ТТН" if order.get("ttn") else "🔢 Додати ТТН", "ttn"))
     if status not in ("Відправлено", "Скасовано"):
         actions.append(("❌ Скасувати", "cancel"))
     keyboard = [[{"text": title, "callback_data": "order:{}:{}".format(order_id, action)}]
@@ -98,14 +100,17 @@ def order_list_buttons(command, get_orders):
     return {"inline_keyboard": rows + result["inline_keyboard"]}
 
 
-def change_site_status(order_id, action):
+def change_site_status(order_id, action, ttn=None):
     key = os.getenv("SILVA_ORDER_BRIDGE_KEY", "").strip()
     bypass = os.getenv("SILVA_SITE_BYPASS_TOKEN", "").strip()
     if not key or not bypass:
         raise RuntimeError("Службове з'єднання ще не налаштовано")
+    payload = {"id": order_id, "action": action}
+    if ttn is not None:
+        payload["ttn"] = ttn
     request = urllib.request.Request(
         SHOP_URL.rstrip("/") + "/api/internal/orders",
-        data=json.dumps({"id": order_id, "action": action}).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "X-Silva-Bridge-Key": key,
                  "OAI-Sites-Authorization": "Bearer " + bypass},
         method="POST",
@@ -135,13 +140,16 @@ def format_order(order):
             str(item.get("color", "—"))[:25], str(item.get("size", "—"))[:25],
         ) for item in order.get("items", [])[:10]
     ) or "Товари не вказані"
-    return "№ {} · {} грн\n{}\nСтатус: {}\nПокупець: {}\nТелефон: {}\nДоставка: {}\nАдреса: {}\nКоментар: {}".format(
+    result = "№ {} · {} грн\n{}\nСтатус: {}\nПокупець: {}\nТелефон: {}\nДоставка: {}\nАдреса: {}\nКоментар: {}".format(
         str(order.get("id", "—"))[:16], order.get("total", "—"), products,
         order.get("status", "—"), str(order.get("customer") or "—")[:70],
         str(order.get("phone") or "—")[:30], order.get("delivery", "—"),
         str(order.get("address") or "Самовивіз")[:250],
         str(order.get("comment") or "—")[:350],
     )
+    if order.get("ttn"):
+        result += "\nТТН Нової пошти: " + str(order["ttn"])[:20]
+    return result
 
 
 def notify(message):
@@ -238,6 +246,19 @@ def handle_update(update, get_orders):
                 send(chat["id"], "🧪 Заявка з SILVA\n" + format_order(order), order_buttons(order))
             else:
                 send(chat["id"], "Заявку не знайдено. Онови список кнопкою «Нові заявки».", admin_buttons())
+        elif command.startswith("order:") and command.endswith(":ttn"):
+            parts = command.split(":", 2)
+            order_id = parts[1] if len(parts) == 3 else ""
+            order = next((o for o in get_orders() if o.get("id") == order_id), None)
+            if (not re.fullmatch(r"[a-f0-9-]{36}", order_id, re.I) or not order
+                    or "самовив" in str(order.get("delivery", "")).lower()
+                    or order.get("status") not in ("Готується до відправлення", "Відправлено")):
+                send(chat["id"], "Для цієї заявки ТТН зараз недоступний.", admin_buttons())
+            else:
+                send(chat["id"],
+                     "🔢 Введи ТТН для заявки {}.\nНадішли 14 цифр із квитанції Нової пошти. "
+                     "Номер буде збережено, а заявку позначено як відправлену.".format(order_id),
+                     {"force_reply": True, "input_field_placeholder": "14 цифр ТТН"})
         elif command.startswith("order:"):
             parts = command.split(":", 2)
             if len(parts) != 3 or not re.fullmatch(r"[a-f0-9-]{36}", parts[1], re.I) or parts[2] not in ("confirm", "prepare", "ship", "pickup_ready", "cancel"):
@@ -258,6 +279,23 @@ def handle_update(update, get_orders):
     if chat.get("type") != "private" or not isinstance(user_id, int):
         return
     chat_id = chat["id"]
+    prompt = str((message.get("reply_to_message") or {}).get("text") or "")
+    ttn_prompt = re.match(r"^🔢 Введи ТТН для заявки ([a-f0-9-]{36})\.", prompt, re.I)
+    if ttn_prompt:
+        if not is_admin(user_id):
+            send(chat_id, "ТТН можуть додавати лише Лора та Гліб.")
+            return
+        ttn = re.sub(r"[\s-]+", "", str(message.get("text") or ""))
+        if not re.fullmatch(r"\d{14}", ttn):
+            send(chat_id, prompt + "\n⚠️ ТТН має містити 14 цифр. Спробуй ще раз.",
+                 {"force_reply": True, "input_field_placeholder": "14 цифр ТТН"})
+            return
+        try:
+            order = change_site_status(ttn_prompt.group(1), "set_ttn", ttn=ttn)
+            send(chat_id, "✅ ТТН збережено!\n" + format_order(order), order_buttons(order))
+        except Exception:
+            send(chat_id, "Не вдалося зберегти ТТН. Відкрий заявку й спробуй ще раз.", admin_buttons())
+        return
     command = str(message.get("text", "")).split(" ", 1)[0].split("@", 1)[0].lower()
     if command in ("/id", "/me"):
         send(chat_id, "Твій Telegram ID: {}\nЦе номер для налаштування доступу до адмінкнопок.".format(user_id))
