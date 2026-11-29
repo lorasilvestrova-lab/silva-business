@@ -75,21 +75,23 @@ def format_order(order):
             str(item.get("color", "—"))[:25], str(item.get("size", "—"))[:25],
         ) for item in order.get("items", [])[:10]
     ) or "Товари не вказані"
-    return "№ {} · {} грн\n{}\nСтатус: {}\nДоставка: {}\nАдреса: {}".format(
+    return "№ {} · {} грн\n{}\nСтатус: {}\nПокупець: {}\nТелефон: {}\nДоставка: {}\nАдреса: {}\nКоментар: {}".format(
         str(order.get("id", "—"))[:16], order.get("total", "—"), products,
-        order.get("status", "—"), order.get("delivery", "—"),
+        order.get("status", "—"), str(order.get("customer") or "—")[:70],
+        str(order.get("phone") or "—")[:30], order.get("delivery", "—"),
         str(order.get("address") or "Самовивіз")[:250],
+        str(order.get("comment") or "—")[:350],
     )
 
 
 def notify(message):
     """Only verified admins receive test backend events, never unknown subscribers."""
     if not TOKEN:
-        return
+        return 0
     recipients = admin_ids()
     if not recipients:
         print("SILVA Telegram: no admin IDs; test notice not sent", flush=True)
-        return
+        return 0
     lines = [
         "🧪 SILVA — ТЕСТОВА ЗАЯВКА (не реальна покупка)",
         str(message.get("event", "Заявка")),
@@ -97,17 +99,24 @@ def notify(message):
         "Сума: " + str(message.get("total", "—")) + " грн",
         "Доставка: " + str(message.get("delivery", "—")),
         "Адреса: " + str(message.get("address", "—"))[:250],
+        "Покупець: " + str(message.get("customer") or "—")[:70],
+        "Телефон: " + str(message.get("phone") or "—")[:30],
+        "Тип: " + str(message.get("type") or "—")[:25],
+        "Коментар: " + str(message.get("comment") or "—")[:350],
     ]
     for item in message.get("items", [])[:10]:
         lines.append("• {} ×{} · {} · {}".format(
             str(item.get("name", "Костюм"))[:50], item.get("qty", 1),
             str(item.get("color", "—"))[:25], str(item.get("size", "—"))[:25],
         ))
+    delivered = 0
     for user_id in recipients:
         try:
             send(user_id, "\n".join(lines))
+            delivered += 1
         except Exception:
             print("SILVA Telegram: test notice delivery failed", flush=True)
+    return delivered
 
 
 def report(command, get_orders):
@@ -119,7 +128,7 @@ def report(command, get_orders):
     elif command == "shipping":
         orders = [o for o in orders if o.get("status") in ("Підтверджено", "Тестова оплата підтверджена")]
     elif command == "pickup":
-        orders = [o for o in orders if o.get("delivery") == "Самовивіз"]
+        orders = [o for o in orders if "самовив" in str(o.get("delivery", "")).lower()]
     titles = {"orders": "Останні тестові заявки", "paid": "Тестові оплати",
               "shipping": "Очікують відправлення", "pickup": "Самовивіз"}
     heading = titles.get(command, "Заявки")

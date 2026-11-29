@@ -1,9 +1,11 @@
 import bot
-import os, sqlite3, json, secrets, html, hmac
+import os, sqlite3, json, secrets, html, hmac, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 ROOT=Path(__file__).parent; DB=Path(os.environ.get('SILVA_DB',str(ROOT/'store.sqlite'))); TOKEN=os.environ.get('SILVA_TEST_PASSWORD') or secrets.token_urlsafe(24)
+BRIDGE_KEY=os.getenv('SILVA_ORDER_BRIDGE_KEY','').strip()
+SITE_BYPASS_TOKEN=os.getenv('SILVA_SITE_BYPASS_TOKEN','').strip()
 def db():
  c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 def init():
@@ -11,10 +13,20 @@ def init():
   c.executescript('CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, data TEXT); CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, data TEXT); CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, data TEXT);')
   c.execute('INSERT OR IGNORE INTO products VALUES(2611,?)',(json.dumps(dict(id=2611,name='Підлітковий зимовий костюм',price=999,colors='Сірий,Чорний',sizes='146–152,158–164,168–172',photo='photo3.jpg',stock='Уточнюйте у продавця',video='',description='Фліс полар',active=True)),))
 def notify(c,o,event):
- message=dict(event=event,order=o['id'],total=o['total'],delivery=o['delivery'],address=o['address'] or 'Самовивіз: 7 КМ, 5 майданчик, магазин №23',items=o['items'],test=True,channel='Telegram (макет, не надіслано)')
+ message=dict(event=event,order=o['id'],total=o['total'],delivery=o['delivery'],address=o['address'] or 'Самовивіз: 7 КМ, 5 майданчик, магазин №23',items=o['items'],customer=o.get('customer',''),phone=o.get('phone',''),type=o.get('type',''),comment=o.get('comment',''),test=True)
  c.execute('INSERT INTO notifications(data) VALUES(?)',(json.dumps(message,ensure_ascii=False),))
- bot.notify(message)
+ return bot.notify(message)
 def telegram_orders():
+ if BRIDGE_KEY and SITE_BYPASS_TOKEN:
+  try:
+   url=bot.SHOP_URL.rstrip('/')+'/api/internal/orders'
+   headers={'X-Silva-Bridge-Key':BRIDGE_KEY,'OAI-Sites-Authorization':'Bearer '+SITE_BYPASS_TOKEN}
+   request=urllib.request.Request(url,headers=headers)
+   with urllib.request.urlopen(request,timeout=12) as response:
+    result=json.load(response)
+   if isinstance(result.get('orders'),list): return list(reversed(result['orders']))
+  except Exception:
+   print('SILVA: private order archive unavailable; using bot cache',flush=True)
  with db() as c: return [json.loads(row['data']) for row in c.execute('SELECT data FROM orders')]
 class H(BaseHTTPRequestHandler):
  def reply(self,obj,status=200):
@@ -49,6 +61,27 @@ class H(BaseHTTPRequestHandler):
    except Exception:
     print('SILVA Telegram: update handling failed',flush=True)
     return self.reply({'error':'Не вдалося обробити повідомлення'},500)
+  if urlparse(self.path).path=='/api/site-order':
+   if not BRIDGE_KEY or not hmac.compare_digest(self.headers.get('X-Silva-Bridge-Key',''),BRIDGE_KEY):
+    return self.reply({'error':'Доступ заборонено'},403)
+   try:
+    n=int(self.headers.get('Content-Length',0))
+    if not 0<n<=30000: return self.reply({'error':'Завеликий запит'},413)
+    data=json.loads(self.rfile.read(n)); o=data.get('order')
+    if not isinstance(o,dict) or not o.get('test') or not isinstance(o.get('items'),list) or not o.get('id'):
+     return self.reply({'error':'Некоректна заявка'},400)
+    with db() as c:
+     existing=c.execute('SELECT data FROM orders WHERE id=?',(str(o['id']),)).fetchone()
+     if existing: return self.reply({'ok':True,'duplicate':True})
+     if not o.get('customer') or not o.get('phone') or not o.get('delivery'):
+      return self.reply({'error':'Не вказано покупця чи доставку'},400)
+     delivered=notify(c,o,'Нова тестова заявка із сайту')
+     if not delivered: return self.reply({'error':'Telegram не підтвердив повідомлення'},502)
+     c.execute('INSERT INTO orders VALUES(?,?)',(str(o['id']),json.dumps(o,ensure_ascii=False)))
+    return self.reply({'ok':True,'notified':delivered})
+   except Exception:
+    print('SILVA: site order bridge failed',flush=True)
+    return self.reply({'error':'Помилка передачі заявки'},500)
   try:
    n=int(self.headers.get('Content-Length',0)); assert 0<n<8000000; d=json.loads(self.rfile.read(n)); path=self.path
    with db() as c:
