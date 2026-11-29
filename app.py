@@ -14,12 +14,15 @@ def notify(c,o,event):
  message=dict(event=event,order=o['id'],total=o['total'],delivery=o['delivery'],address=o['address'] or 'Самовивіз: 7 КМ, 5 майданчик, магазин №23',items=o['items'],test=True,channel='Telegram (макет, не надіслано)')
  c.execute('INSERT INTO notifications(data) VALUES(?)',(json.dumps(message,ensure_ascii=False),))
  bot.notify(message)
+def telegram_orders():
+ with db() as c: return [json.loads(row['data']) for row in c.execute('SELECT data FROM orders')]
 class H(BaseHTTPRequestHandler):
  def reply(self,obj,status=200):
   b=json.dumps(obj,ensure_ascii=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
  def auth(self): return hmac.compare_digest(self.headers.get('Authorization',''), 'Bearer '+TOKEN)
  def do_GET(self):
   path=urlparse(self.path).path
+  if path=='/health': return self.reply({'ok':True,'service':'silva-business-bot'})
   if path.startswith('/api/track/'):
    with db() as c: r=c.execute('SELECT data FROM orders WHERE id=?',(path.rsplit('/',1)[-1],)).fetchone()
    if not r: return self.reply({'error':'Заявку не знайдено'},404)
@@ -35,6 +38,17 @@ class H(BaseHTTPRequestHandler):
   if f.parent!=ROOT or f.suffix not in ['.html','.jpg','.js','.css'] or not f.is_file(): return self.send_error(404)
   self.send_response(200); self.send_header('Content-Type',{'.html':'text/html; charset=utf-8','.jpg':'image/jpeg','.js':'text/javascript; charset=utf-8','.css':'text/css'}[f.suffix]); self.end_headers(); self.wfile.write(f.read_bytes())
  def do_POST(self):
+  if urlparse(self.path).path=='/telegram/webhook':
+   if not bot.verify_webhook(self.headers.get('X-Telegram-Bot-Api-Secret-Token','')): return self.reply({'error':'Доступ заборонено'},403)
+   try:
+    n=int(self.headers.get('Content-Length',0)); assert 0<n<=200000
+    update=json.loads(self.rfile.read(n))
+    if not isinstance(update,dict): return self.reply({'error':'Невірний запит'},400)
+    bot.handle_update(update,telegram_orders)
+    return self.reply({'ok':True})
+   except Exception:
+    print('SILVA Telegram: update handling failed',flush=True)
+    return self.reply({'error':'Не вдалося обробити повідомлення'},500)
   try:
    n=int(self.headers.get('Content-Length',0)); assert 0<n<8000000; d=json.loads(self.rfile.read(n)); path=self.path
    with db() as c:
@@ -57,4 +71,4 @@ class H(BaseHTTPRequestHandler):
    return self.reply({'error':'Невідомий запит'},404)
   except Exception: return self.reply({'error':'Перевірте введені дані'},400)
 if __name__=='__main__':
- init(); bot.start(); print('SILVA test server',flush=True); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),H).serve_forever()
+ init(); server=ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),H); bot.start(); print('SILVA test server',flush=True); server.serve_forever()
