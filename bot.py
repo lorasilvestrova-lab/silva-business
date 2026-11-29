@@ -180,6 +180,6 @@ def start():
                 allowed_updates=["message", "callback_query"])
             print("SILVA Telegram webhook configured", flush=True)
         except Exception:
-            print("SILVA Telegram webhook registration failed", flush=True)
+            print("SILVA Telegram webhook registration failed: {} status={}".format(type(__import__("sys").exc_info()[1]).__name__, getattr(__import__("sys").exc_info()[1], "code", "none")), flush=True)
 
     threading.Thread(target=register_webhook, daemon=True).start()
