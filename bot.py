@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import urllib.request
+import urllib.error
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 SHOP_URL = os.getenv("SILVA_SITE_URL", "https://silva-2611-cart-test.umberhaven9.chatgpt.site").strip()
@@ -61,6 +63,64 @@ def admin_buttons():
     ]}
 
 
+def order_buttons(order):
+    """Buttons never contain personal data or a secret, only an order UUID."""
+    order_id = str(order.get("id", ""))
+    if not re.fullmatch(r"[a-f0-9-]{36}", order_id, re.I):
+        return admin_buttons()
+    status = str(order.get("status", ""))
+    pickup = "самовив" in str(order.get("delivery", "")).lower()
+    actions = []
+    if status in ("Нова тестова заявка", "Очікує підтвердження наявності"):
+        actions.append(("✅ Підтвердити", "confirm"))
+    elif status == "Підтверджено":
+        actions.append(("🏬 Готовий до видачі", "pickup_ready") if pickup else ("📦 Підготувати", "prepare"))
+    elif status == "Готується до відправлення" and not pickup:
+        actions.append(("🚚 Відправлено", "ship"))
+    if status not in ("Відправлено", "Скасовано"):
+        actions.append(("❌ Скасувати", "cancel"))
+    keyboard = [[{"text": title, "callback_data": "order:{}:{}".format(order_id, action)}]
+                for title, action in actions]
+    keyboard.append([{"text": "📦 До списку заявок", "callback_data": "orders"}])
+    return {"inline_keyboard": keyboard}
+
+
+def order_list_buttons(command, get_orders):
+    result = admin_buttons()
+    if command not in ("orders", "paid", "shipping", "pickup"):
+        return result
+    rows = []
+    for order in filtered_orders(command, get_orders)[-5:][::-1]:
+        order_id = str(order.get("id", ""))
+        if re.fullmatch(r"[a-f0-9-]{36}", order_id, re.I):
+            rows.append([{"text": "⚙️ Заявка № {}".format(order_id[:8]),
+                          "callback_data": "view:" + order_id}])
+    return {"inline_keyboard": rows + result["inline_keyboard"]}
+
+
+def change_site_status(order_id, action):
+    key = os.getenv("SILVA_ORDER_BRIDGE_KEY", "").strip()
+    bypass = os.getenv("SILVA_SITE_BYPASS_TOKEN", "").strip()
+    if not key or not bypass:
+        raise RuntimeError("Службове з'єднання ще не налаштовано")
+    request = urllib.request.Request(
+        SHOP_URL.rstrip("/") + "/api/internal/orders",
+        data=json.dumps({"id": order_id, "action": action}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Silva-Bridge-Key": key,
+                 "OAI-Sites-Authorization": "Bearer " + bypass},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as error:
+        # Keep secrets and personal information out of logs and error messages.
+        raise RuntimeError("Дія недоступна (HTTP {})".format(error.code)) from None
+    if not data.get("ok") or not isinstance(data.get("order"), dict):
+        raise RuntimeError("Сайт не підтвердив зміну статусу")
+    return data["order"]
+
+
 def send(chat_id, message, buttons=None):
     data = {"chat_id": chat_id, "text": str(message)[:4000]}
     if buttons:
@@ -112,23 +172,42 @@ def notify(message):
     delivered = 0
     for user_id in recipients:
         try:
-            send(user_id, "\n".join(lines))
+            order_id = str(message.get("order", ""))
+            buttons = order_buttons({"id": order_id, "status": "Нова тестова заявка", "delivery": message.get("delivery", "")}) if re.fullmatch(r"[a-f0-9-]{36}", order_id, re.I) else None
+            send(user_id, "\n".join(lines), buttons)
             delivered += 1
         except Exception:
             print("SILVA Telegram: test notice delivery failed", flush=True)
     return delivered
 
 
+def filtered_orders(command, get_orders):
+    orders = list(get_orders())
+    if command == "orders":
+        orders = [o for o in orders if o.get("status") in ("Нова тестова заявка", "Очікує підтвердження наявності")]
+    elif command == "paid":
+        orders = [o for o in orders if o.get("paid") or o.get("status") == "Тестова оплата підтверджена"]
+    elif command == "shipping":
+        orders = [o for o in orders if o.get("status") in ("Підтверджено", "Готується до відправлення", "Тестова оплата підтверджена") and "самовив" not in str(o.get("delivery", "")).lower()]
+    elif command == "pickup":
+        orders = [o for o in orders if "самовив" in str(o.get("delivery", "")).lower() and o.get("status") != "Скасовано"]
+    return orders
+
+
 def report(command, get_orders):
     orders = list(get_orders())
     if command == "stats":
-        return "🧪 Тестовий режим\nЗаявок: {}\nРеальні оплати ще не підключено.".format(len(orders))
-    if command == "paid":
-        orders = [o for o in orders if o.get("paid") or o.get("status") == "Тестова оплата підтверджена"]
-    elif command == "shipping":
-        orders = [o for o in orders if o.get("status") in ("Підтверджено", "Тестова оплата підтверджена")]
-    elif command == "pickup":
-        orders = [o for o in orders if "самовив" in str(o.get("delivery", "")).lower()]
+        return ("📊 SILVA · тестова статистика\n"
+                "Усього заявок: {}\nНові: {}\nОчікують відправлення: {}\n"
+                "Відправлено: {}\nСкасовано: {}\n"
+                "Сума тестових заявок: {} грн\n\n"
+                "🧪 Це не реальні продажі. Оплата ще не підключена.").format(
+                    len(orders), len([o for o in orders if o.get("status") in ("Нова тестова заявка", "Очікує підтвердження наявності")]),
+                    len([o for o in orders if o.get("status") in ("Підтверджено", "Готується до відправлення")]),
+                    len([o for o in orders if o.get("status") == "Відправлено"]),
+                    len([o for o in orders if o.get("status") == "Скасовано"]),
+                    sum(int(o.get("total", 0)) for o in orders if isinstance(o.get("total"), (int, float))))
+    orders = filtered_orders(command, lambda: orders)
     titles = {"orders": "Останні тестові заявки", "paid": "Тестові оплати",
               "shipping": "Очікують відправлення", "pickup": "Самовивіз"}
     heading = titles.get(command, "Заявки")
@@ -148,10 +227,29 @@ def handle_update(update, get_orders):
         except Exception:
             print("SILVA Telegram: callback acknowledgement failed", flush=True)
         command = callback.get("data", "")
-        if is_admin(user_id) and command in ("orders", "paid", "shipping", "pickup", "stats"):
-            send(chat["id"], report(command, get_orders), admin_buttons())
-        else:
+        if not is_admin(user_id):
             send(chat["id"], "Доступ до заявок лише для Лори та Гліба. Надішли /id для свого Telegram ID.")
+        elif command in ("orders", "paid", "shipping", "pickup", "stats"):
+            send(chat["id"], report(command, get_orders), order_list_buttons(command, get_orders))
+        elif command.startswith("view:"):
+            order_id = command[5:]
+            order = next((o for o in get_orders() if o.get("id") == order_id), None)
+            if order:
+                send(chat["id"], "🧪 Заявка з SILVA\n" + format_order(order), order_buttons(order))
+            else:
+                send(chat["id"], "Заявку не знайдено. Онови список кнопкою «Нові заявки».", admin_buttons())
+        elif command.startswith("order:"):
+            parts = command.split(":", 2)
+            if len(parts) != 3 or not re.fullmatch(r"[a-f0-9-]{36}", parts[1], re.I) or parts[2] not in ("confirm", "prepare", "ship", "pickup_ready", "cancel"):
+                send(chat["id"], "Некоректна дія", admin_buttons())
+            else:
+                try:
+                    order = change_site_status(parts[1], parts[2])
+                    send(chat["id"], "✅ Статус тестової заявки змінено!\n" + format_order(order), order_buttons(order))
+                except Exception:
+                    send(chat["id"], "Не вдалося змінити статус. Можливо, потрібен попередній крок. Відкрий заявку знову.", admin_buttons())
+        else:
+            send(chat["id"], "Невідома команда", admin_buttons())
         return
 
     message = update.get("message") or {}
@@ -171,7 +269,7 @@ def handle_update(update, get_orders):
         send(chat_id, "Відкрити каталог SILVA:", shop_buttons())
     elif command in ("/orders", "/paid", "/shipping", "/pickup", "/stats"):
         if is_admin(user_id):
-            send(chat_id, report(command[1:], get_orders), admin_buttons())
+            send(chat_id, report(command[1:], get_orders), order_list_buttons(command[1:], get_orders))
         else:
             send(chat_id, "Ця команда доступна лише власникам. Надішли /id, щоб дізнатися свій Telegram ID.")
     else:
